@@ -1,5 +1,5 @@
 const { RekognitionClient, DetectLabelsCommand, DetectTextCommand, RecognizeCelebritiesCommand } = require("@aws-sdk/client-rekognition");
-const { S3Client, HeadObjectCommand } = require("@aws-sdk/client-s3");
+const { S3Client, HeadObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
 const { DynamoDBClient, PutItemCommand, GetItemCommand } = require("@aws-sdk/client-dynamodb");
 
 const rekognition = new RekognitionClient({ region: "ap-south-1" });
@@ -7,11 +7,11 @@ const s3Client = new S3Client({ region: "ap-south-1" });
 const dynamo = new DynamoDBClient({ region: "ap-south-1" });
 const TABLE = process.env.TABLE_NAME;
 
-const BLOCKED_LABEL_TAGS = [
-  "Driving License","Id Cards","Credit Card","Debit Card","Document","Text",
-  "Paper","Label","Symbol","Person","Face","Head","Selfie","Adult",
-  "Female","Male","Finger","Hand","Arm"
-];
+const USELESS_TAGS = new Set([
+  "Person","Face","Head","Adult","Female","Male","Body Part",
+  "Text","Paper","Label","Symbol","Arm","Finger","Hand",
+  "Driving License","Id Cards","Credit Card","Debit Card",
+]);
 
 async function alreadyProcessed(userId, imageId) {
   try {
@@ -30,51 +30,40 @@ async function getS3Metadata(bucket, key) {
   } catch(e) { return {}; }
 }
 
+async function getImageBytes(bucket, key) {
+  try {
+    const response = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const chunks = [];
+    for await (const chunk of response.Body) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  } catch(e) { return null; }
+}
+
 function detectDocType(text) {
   const t = text.toLowerCase();
   if (t.includes("aadhaar") || t.includes("aadhar") || t.includes("uidai")) return "Aadhaar";
   if (t.includes("permanent account") || t.includes("income tax")) return "PAN Card";
   if (t.includes("driving") && t.includes("licen")) return "Driving Licence";
-  if (t.includes("passport")) return "Passport";
+  if (t.includes("passport") && t.includes("republic")) return "Passport";
   if (t.includes("voter") || t.includes("election commission")) return "Voter ID";
   if (t.includes("resume") || t.includes("curriculum vitae") ||
       (t.includes("experience") && t.includes("education")) ||
       (t.includes("skills") && t.includes("education")) ||
       (t.includes("summary") && t.includes("experience"))) return "Resume";
-  if (t.includes("invoice") || t.includes("gst")) return "Invoice";
-  if (t.includes("certificate")) return "Certificate";
-  if (t.includes("salary") || t.includes("payslip")) return "Salary Slip";
-  if (t.includes("bank statement") || t.includes("account statement")) return "Bank Statement";
-  if (t.includes("prescription") || t.includes("medicine")) return "Prescription";
+  if (t.includes("invoice") || t.includes("gst") || t.includes("bill to")) return "Invoice";
+  if (t.includes("certificate") && !t.includes("ssl")) return "Certificate";
+  if (t.includes("salary") || t.includes("payslip") || t.includes("pay slip")) return "Salary Slip";
+  if (t.includes("bank") && (t.includes("statement") || t.includes("account") ||
+      t.includes("balance") || t.includes("transaction") || t.includes("ifsc"))) return "Bank Statement";
+  if (t.includes("passbook") || t.includes("savings account")) return "Bank Passbook";
+  if (t.includes("prescription") || t.includes("medicine") || t.includes("tablet")) return "Prescription";
   if (t.includes("admit card") || t.includes("hall ticket")) return "Admit Card";
   if (t.includes("marksheet") || t.includes("mark sheet")) return "Marksheet";
   if (t.includes("insurance") || t.includes("policy number")) return "Insurance";
+  if (t.includes("cheque") || t.includes("pay to the order")) return "Cheque";
+  if (t.includes("receipt") || t.includes("payment received")) return "Receipt";
   if (t.trim().length > 20) return "Document";
   return null;
-}
-
-function extractImportantWords(text) {
-  const stopWords = new Set([
-    "the","and","for","are","but","not","you","all","any","can","was",
-    "one","our","out","day","get","has","him","his","how","its","may",
-    "new","now","old","see","two","who","did","let","put","say","she",
-    "too","use","www","http","https","com","email","phone","address",
-    "mobile","date","sir","dear","from","with","this","that","have",
-    "been","your","they","will","were","what","when","which","where",
-    "there","these","those","than","then","into","over","also","more",
-    "some","such","only","other","after","before","about","like","just"
-  ]);
-  const words = text.toLowerCase()
-    .replace(/[^a-zA-Z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter(w => w.length > 2)
-    .filter(w => !stopWords.has(w));
-  const freq = {};
-  words.forEach(w => freq[w] = (freq[w] || 0) + 1);
-  return Object.entries(freq)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 15)
-    .map(([w]) => w);
 }
 
 exports.handler = async (event) => {
@@ -86,8 +75,9 @@ exports.handler = async (event) => {
       const userId = parts[1];
       const imageId = parts[2];
       const fileName = parts[3] || "";
+      const fileExt = fileName.toLowerCase().split(".").pop();
 
-      console.log("Processing:", fileName, "imageId:", imageId);
+      console.log("Processing:", fileName);
 
       const exists = await alreadyProcessed(userId, imageId);
       if (exists) {
@@ -95,52 +85,73 @@ exports.handler = async (event) => {
         continue;
       }
 
-      const [rekLabels, rekText, rekCelebs, metadata] = await Promise.all([
+      const metadata = await getS3Metadata(bucket, key);
+      const isWebp = fileExt === "webp";
+      const imageRef = isWebp
+        ? { Bytes: await getImageBytes(bucket, key) }
+        : { S3Object: { Bucket: bucket, Name: key } };
+
+      if (isWebp && !imageRef.Bytes) {
+        console.log("Could not read webp");
+        continue;
+      }
+
+      const [rekLabels, rekText, rekCelebs] = await Promise.all([
         rekognition.send(new DetectLabelsCommand({
-          Image: { S3Object: { Bucket: bucket, Name: key } },
-          MaxLabels: 30,
-          MinConfidence: 60,
+          Image: imageRef,
+          MaxLabels: 50,
+          MinConfidence: 70,
         })),
         rekognition.send(new DetectTextCommand({
-          Image: { S3Object: { Bucket: bucket, Name: key } }
+          Image: imageRef
         })).catch(() => ({ TextDetections: [] })),
         rekognition.send(new RecognizeCelebritiesCommand({
-          Image: { S3Object: { Bucket: bucket, Name: key } }
+          Image: imageRef
         })).catch(() => ({ CelebrityFaces: [] })),
-        getS3Metadata(bucket, key)
       ]);
 
       const allLabels = rekLabels.Labels.map(l => l.Name);
+      console.log("All labels:", allLabels);
 
-      const celebrities = rekCelebs.CelebrityFaces || [];
-      const celebNames = celebrities
+      const cleanLabels = allLabels.filter(l => !USELESS_TAGS.has(l));
+      console.log("Clean labels:", cleanLabels);
+
+      const celebrities = (rekCelebs.CelebrityFaces || [])
         .filter(c => c.MatchConfidence >= 80)
         .map(c => c.Name);
-      const celebCategories = celebrities
-        .filter(c => c.MatchConfidence >= 80)
-        .flatMap(c => c.KnownGender?.Type ? [c.KnownGender.Type] : []);
-
-      console.log("Labels:", allLabels);
-      console.log("Celebrities:", celebNames);
+      console.log("Celebrities:", celebrities);
 
       const allLines = rekText.TextDetections
         .filter(t => t.Type === "LINE")
         .map(t => t.DetectedText);
       const fullText = allLines.join(" ");
+      console.log("Text:", fullText.substring(0, 200));
 
       const docType = detectDocType(fullText) ||
-        (celebNames.length > 0 ? "Celebrity Photo" : "Photo");
+        (celebrities.length > 0 ? "Celebrity Photo" : "Photo");
+      console.log("DocType:", docType);
 
-      const importantWords = extractImportantWords(fullText);
-      const cleanLabels = allLabels.filter(t => !BLOCKED_LABEL_TAGS.includes(t));
+      const finalTags = new Set(cleanLabels);
 
-      const uploadDate     = metadata.uploaddate || "";
-      const uploadTime     = metadata.uploadtime || "";
-      const uploadTimestamp= metadata.uploadtimestamp || "";
-      const uploadDay      = metadata.uploadday || "";
-      const uploadMonth    = metadata.uploadmonth || "";
-      const uploadYear     = metadata.uploadyear || "";
-      const uploadIsoDate  = metadata.uploadisodate || "";
+      if (celebrities.length > 0) {
+        finalTags.add("Celebrity");
+        celebrities.forEach(name => {
+          finalTags.add(name);
+          name.split(" ").filter(p => p.length > 2).forEach(p => finalTags.add(p));
+        });
+      }
+
+      if (docType !== "Photo" && docType !== "Celebrity Photo") {
+        finalTags.add(docType);
+      }
+
+      const uploadDate       = metadata.uploaddate || "";
+      const uploadTime       = metadata.uploadtime || "";
+      const uploadTimestamp  = metadata.uploadtimestamp || "";
+      const uploadDay        = metadata.uploadday || "";
+      const uploadMonth      = metadata.uploadmonth || "";
+      const uploadYear       = metadata.uploadyear || "";
+      const uploadIsoDate    = metadata.uploadisodate || "";
       const locationVillage  = metadata.locationvillage || "";
       const locationTown     = metadata.locationtown || "";
       const locationCity     = metadata.locationcity || "";
@@ -154,36 +165,14 @@ exports.handler = async (event) => {
       const latitude         = metadata.latitude || "";
       const longitude        = metadata.longitude || "";
 
-      const allTags = new Set([
-        ...cleanLabels,
-        ...importantWords,
-        ...celebNames,
-      ]);
+      if (uploadMonth) finalTags.add(uploadMonth);
+      if (uploadYear) finalTags.add(uploadYear);
+      if (locationLocalArea) finalTags.add(locationLocalArea);
+      if (locationDistrict) finalTags.add(locationDistrict);
+      if (locationState) finalTags.add(locationState);
 
-      if (celebNames.length > 0) {
-        allTags.add("Celebrity");
-        allTags.add("Famous Person");
-        celebNames.forEach(name => {
-          allTags.add(name);
-          name.split(" ").forEach(part => {
-            if (part.length > 2) allTags.add(part);
-          });
-        });
-      }
-
-      if (docType !== "Photo" && docType !== "Celebrity Photo") allTags.add(docType);
-      if (uploadDate) allTags.add(uploadDate);
-      if (uploadMonth) allTags.add(uploadMonth);
-      if (uploadYear) allTags.add(uploadYear);
-      if (uploadDay) allTags.add(uploadDay);
-      if (locationLocalArea) allTags.add(locationLocalArea);
-      if (locationDistrict) allTags.add(locationDistrict);
-      if (locationState) allTags.add(locationState);
-      if (allLabels.some(t => ["Dog","Canine","Puppy"].includes(t))) allTags.add("Dog");
-      if (allLabels.some(t => ["Cat","Feline","Kitten"].includes(t))) allTags.add("Cat");
-      if (allLabels.some(t => ["Dog","Cat","Canine","Feline","Animal","Pet","Bird"].includes(t))) allTags.add("Animal");
-
-      const uniqueTags = [...allTags].filter(Boolean);
+      const uniqueTags = [...finalTags].filter(Boolean);
+      console.log("Final tags:", uniqueTags);
 
       await dynamo.send(new PutItemCommand({
         TableName: TABLE,
@@ -215,14 +204,11 @@ exports.handler = async (event) => {
           latitude:         { S: latitude },
           longitude:        { S: longitude },
           fullText:         { S: fullText.substring(0, 1000) },
-          celebrities:      { S: JSON.stringify(celebNames) },
+          celebrities:      { S: JSON.stringify(celebrities) },
         },
       }));
 
-      console.log("Saved:", docType,
-        "celebs:", celebNames,
-        "tags:", uniqueTags.length);
-
+      console.log("✅ Saved:", fileName, "→", docType, "tags:", uniqueTags);
     } catch (err) {
       console.error("Error:", err);
     }

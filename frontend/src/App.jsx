@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { resizeImage } from "./resize";
 import { getImageUrl } from "./utils";
 import { getLocation } from "./location";
+import { getFileError } from "./uploadHandler";
 
 const API = import.meta.env.VITE_API_URL;
 const USER_ID = import.meta.env.VITE_USER_ID;
@@ -42,13 +43,8 @@ export default function App() {
   useEffect(() => {
     setLocationStatus("detecting");
     getLocation().then(loc => {
-      if (loc) {
-        setLocationData(loc);
-        setLocationStatus("found");
-        console.log("Location detected:", loc);
-      } else {
-        setLocationStatus("denied");
-      }
+      if (loc) { setLocationData(loc); setLocationStatus("found"); }
+      else setLocationStatus("denied");
     });
   }, []);
 
@@ -56,23 +52,29 @@ export default function App() {
     <div style={{maxWidth:"960px",margin:"0 auto",padding:"20px",
       fontFamily:"'Segoe UI',sans-serif",background:"#F8FAFC",minHeight:"100vh"}}>
       <div style={{background:"linear-gradient(135deg,#1D4ED8,#7C3AED)",
-        borderRadius:"16px",padding:"24px",marginBottom:"24px",color:"white"}}>
+        borderRadius:"16px",padding:"20px 24px",marginBottom:"24px",color:"white"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
           <div>
-            <h1 style={{margin:0,fontSize:"28px",fontWeight:"700"}}>🏷️ Image Tagger</h1>
-            <p style={{margin:"4px 0 0",opacity:0.85,fontSize:"13px"}}>
+            <h1 style={{margin:0,fontSize:"26px",fontWeight:"700"}}>🏷️ Image Tagger</h1>
+            <p style={{margin:"4px 0 0",opacity:0.8,fontSize:"12px"}}>
               AI-powered document & photo organizer
             </p>
           </div>
-          <div style={{textAlign:"right",fontSize:"12px",opacity:0.9}}>
-            {locationStatus==="detecting" && <span>📍 Detecting location...</span>}
+          <div style={{textAlign:"right",fontSize:"12px"}}>
+            {locationStatus==="detecting" && <span>📍 Detecting...</span>}
             {locationStatus==="found" && locationData && (
               <div>
-                <div style={{fontWeight:"600",fontSize:"13px"}}>📍 {locationData.localArea || locationData.display}</div>
-                <div style={{opacity:0.8}}>{locationData.district || locationData.state}</div>
+                <div style={{fontWeight:"600",fontSize:"13px"}}>
+                  📍 {locationData.localArea || locationData.display}
+                </div>
+                <div style={{opacity:0.75,fontSize:"11px"}}>
+                  {locationData.district || locationData.state}
+                </div>
               </div>
             )}
-            {locationStatus==="denied" && <span>📍 Location unavailable</span>}
+            {locationStatus==="denied" && (
+              <span style={{opacity:0.75}}>📍 Location unavailable</span>
+            )}
           </div>
         </div>
       </div>
@@ -81,16 +83,18 @@ export default function App() {
         borderRadius:"12px",padding:"6px",boxShadow:"0 1px 3px rgba(0,0,0,0.1)"}}>
         {["upload","gallery"].map(t=>(
           <button key={t} onClick={()=>setTab(t)}
-            style={{flex:1,padding:"10px",borderRadius:"8px",border:"none",cursor:"pointer",
-              background:tab===t?"#1D4ED8":"transparent",
-              color:tab===t?"white":"#6B7280",
-              fontWeight:tab===t?"600":"400",fontSize:"14px"}}>
+            style={{flex:1,padding:"10px",borderRadius:"8px",border:"none",
+              cursor:"pointer",background:tab===t?"#1D4ED8":"transparent",
+              color:tab===t?"white":"#6B7280",fontWeight:tab===t?"600":"400",
+              fontSize:"14px",transition:"all 0.2s"}}>
             {t==="upload"?"📤 Upload":"🖼️ Gallery"}
           </button>
         ))}
       </div>
 
-      {tab==="upload" && <UploadTab setTab={setTab} locationData={locationData} locationStatus={locationStatus} />}
+      {tab==="upload" && (
+        <UploadTab setTab={setTab} locationData={locationData} locationStatus={locationStatus} />
+      )}
       {tab==="gallery" && <GalleryTab />}
     </div>
   );
@@ -107,8 +111,18 @@ function UploadTab({ setTab, locationData, locationStatus }) {
     for (const file of Array.from(files)) {
       const fileKey = `${file.name}_${file.size}_${file.lastModified}`;
       if (uploadingRef.current.has(fileKey)) continue;
-      uploadingRef.current.add(fileKey);
 
+      const fileError = getFileError(file);
+      if (fileError) {
+        const id = Date.now() + Math.random();
+        setUploads(prev => [...prev, {
+          id, name: file.name, status: "error",
+          errorMsg: fileError, location: "", dateTime: ""
+        }]);
+        continue;
+      }
+
+      uploadingRef.current.add(fileKey);
       const id = Date.now() + Math.random();
       setUploads(prev => [...prev, {
         id, name: file.name, status: "uploading",
@@ -118,9 +132,11 @@ function UploadTab({ setTab, locationData, locationStatus }) {
 
       try {
         const resized = await resizeImage(file, 2000);
+        console.log(`${file.name}: ${(file.size/1024).toFixed(0)}KB → ${(resized.size/1024).toFixed(0)}KB`);
+
         const params = new URLSearchParams({
           userId: USER_ID,
-          fileName: file.name,
+          fileName: resized.name || file.name,
           uploadDate: dateTime.date,
           uploadTime: dateTime.time,
           uploadTimestamp: dateTime.timestamp,
@@ -144,8 +160,10 @@ function UploadTab({ setTab, locationData, locationStatus }) {
 
         const res = await fetch(`${API}/upload-url?${params}`);
         const data = await res.json();
+
         await fetch(data.uploadUrl, {
-          method: "PUT", body: resized,
+          method: "PUT",
+          body: resized,
           headers: { "Content-Type": "image/jpeg" }
         });
 
@@ -159,10 +177,11 @@ function UploadTab({ setTab, locationData, locationStatus }) {
           uploadingRef.current.delete(fileKey);
           queryClient.invalidateQueries(["images"]);
         }, 10000);
+
       } catch(e) {
         console.error(e);
         setUploads(prev => prev.map(u =>
-          u.id===id ? {...u, status:"error"} : u
+          u.id===id ? {...u, status:"error", errorMsg: e.message} : u
         ));
         uploadingRef.current.delete(fileKey);
       }
@@ -176,9 +195,7 @@ function UploadTab({ setTab, locationData, locationStatus }) {
         display:"flex",alignItems:"center",gap:"12px"}}>
         <div style={{fontSize:"24px"}}>📍</div>
         <div style={{flex:1}}>
-          <div style={{fontSize:"12px",color:"#9CA3AF",marginBottom:"2px"}}>
-            Current Upload Location
-          </div>
+          <div style={{fontSize:"11px",color:"#9CA3AF",marginBottom:"2px"}}>Upload Location</div>
           {locationStatus==="detecting" && (
             <div style={{fontSize:"13px",color:"#D97706"}}>⏳ Detecting your location...</div>
           )}
@@ -189,10 +206,16 @@ function UploadTab({ setTab, locationData, locationStatus }) {
           )}
           {locationStatus==="denied" && (
             <div style={{fontSize:"13px",color:"#DC2626"}}>
-              ❌ Location access denied — please allow location in browser settings
+              ❌ Allow location access in browser for location tagging
             </div>
           )}
         </div>
+      </div>
+
+      <div style={{background:"#EFF4FF",border:"1px solid #BFCFFF",borderRadius:"10px",
+        padding:"10px 14px",marginBottom:"12px",fontSize:"12px",color:"#1D4ED8"}}>
+        ✅ Supported: <strong>JPG, JPEG, PNG, WEBP, GIF, BMP</strong> &nbsp;|&nbsp;
+        ❌ Not supported: PDF, DOC, MP4, etc.
       </div>
 
       <div onDragOver={e=>e.preventDefault()}
@@ -200,7 +223,8 @@ function UploadTab({ setTab, locationData, locationStatus }) {
         style={{border:"2px dashed #CBD5E1",borderRadius:"12px",padding:"48px 20px",
           textAlign:"center",background:"white",position:"relative",cursor:"pointer",
           boxShadow:"0 1px 3px rgba(0,0,0,0.1)"}}>
-        <input type="file" multiple accept="image/*"
+        <input type="file" multiple
+          accept="image/jpeg,image/jpg,image/png,image/gif,image/bmp,image/webp"
           onChange={e=>{handleFiles(e.target.files);e.target.value="";}}
           style={{position:"absolute",inset:0,opacity:0,cursor:"pointer",
             width:"100%",height:"100%"}} />
@@ -209,17 +233,18 @@ function UploadTab({ setTab, locationData, locationStatus }) {
           Drop images here or click to browse
         </p>
         <p style={{color:"#6B7280",fontSize:"13px"}}>
-          Auto-resized to 2000px • AI detects document type • Location & time saved automatically
+          WEBP files are automatically converted to JPG • Max 10MB per file
         </p>
       </div>
 
       <div style={{marginTop:"16px"}}>
         {[...uploads].reverse().map(u=>(
-          <div key={u.id} style={{background:"white",border:"1px solid #E5E7EB",
+          <div key={u.id} style={{background:"white",border:`1px solid ${
+            u.status==="error"?"#FECACA":u.status==="done"?"#BBF7D0":"#E5E7EB"}`,
             borderRadius:"10px",padding:"14px 16px",marginBottom:"8px",
             boxShadow:"0 1px 2px rgba(0,0,0,0.05)"}}>
             <div style={{display:"flex",justifyContent:"space-between",
-              alignItems:"center",marginBottom:"6px"}}>
+              alignItems:"center",marginBottom:"4px"}}>
               <span style={{fontSize:"13px",fontWeight:"600",maxWidth:"60%",
                 overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
                 {u.name}
@@ -234,19 +259,26 @@ function UploadTab({ setTab, locationData, locationStatus }) {
                   :"❌ Failed"}
               </span>
             </div>
-            <div style={{display:"flex",gap:"16px",fontSize:"11px",color:"#9CA3AF"}}>
-              <span>🕐 {u.dateTime}</span>
-              <span>📍 {u.location}</span>
-            </div>
+            {u.status==="error" && u.errorMsg && (
+              <div style={{fontSize:"12px",color:"#DC2626",marginBottom:"4px"}}>
+                {u.errorMsg}
+              </div>
+            )}
+            {u.status!=="error" && (
+              <div style={{display:"flex",gap:"16px",fontSize:"11px",color:"#9CA3AF"}}>
+                <span>🕐 {u.dateTime}</span>
+                <span>📍 {u.location}</span>
+              </div>
+            )}
           </div>
         ))}
       </div>
 
       {uploads.some(u=>u.status==="done") && (
         <button onClick={()=>setTab("gallery")}
-          style={{width:"100%",marginTop:"12px",padding:"12px",
-            background:"#1D4ED8",color:"white",border:"none",
-            borderRadius:"10px",cursor:"pointer",fontSize:"14px",fontWeight:"600"}}>
+          style={{width:"100%",marginTop:"12px",padding:"12px",background:"#1D4ED8",
+            color:"white",border:"none",borderRadius:"10px",cursor:"pointer",
+            fontSize:"14px",fontWeight:"600"}}>
           View in Gallery →
         </button>
       )}
@@ -329,11 +361,19 @@ function GalleryTab() {
               onError={e=>e.target.style.display="none"} />
             <div style={{marginTop:"16px"}}>
               <h3 style={{margin:"0 0 6px",fontSize:"16px"}}>{selected.fileName}</h3>
-              <span style={{display:"inline-block",padding:"3px 12px",
-                background:"#EFF4FF",color:"#1D4ED8",borderRadius:"20px",
-                fontSize:"12px",fontWeight:"600",marginBottom:"12px"}}>
+              <span style={{display:"inline-block",padding:"3px 12px",background:"#EFF4FF",
+                color:"#1D4ED8",borderRadius:"20px",fontSize:"12px",
+                fontWeight:"600",marginBottom:"12px"}}>
                 📄 {selected.docType}
               </span>
+              {JSON.parse(selected.celebrities||"[]").length > 0 && (
+                <div style={{background:"#FFF7ED",border:"1px solid #FED7AA",
+                  borderRadius:"8px",padding:"8px 12px",marginBottom:"10px"}}>
+                  <span style={{fontSize:"12px",color:"#D97706",fontWeight:"600"}}>
+                    ⭐ Celebrity: {JSON.parse(selected.celebrities).join(", ")}
+                  </span>
+                </div>
+              )}
               <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",
                 gap:"8px",marginBottom:"12px"}}>
                 {selected.uploadDateStr && (
@@ -357,7 +397,7 @@ function GalleryTab() {
                 )}
               </div>
               <div style={{display:"flex",flexWrap:"wrap",gap:"6px",marginBottom:"16px"}}>
-                {(selected.tags||[]).slice(0,10).map(tag=>(
+                {(selected.tags||[]).slice(0,12).map(tag=>(
                   <span key={tag} style={{fontSize:"11px",padding:"3px 10px",
                     borderRadius:"20px",background:"#EFF4FF",color:"#1D4ED8",
                     border:"1px solid #BFCFFF"}}>{tag}</span>
@@ -398,7 +438,8 @@ function GalleryTab() {
               color:showFilters?"white":"#374151",
               border:"1px solid #E5E7EB",borderRadius:"10px",
               cursor:"pointer",fontSize:"13px",fontWeight:"500",whiteSpace:"nowrap"}}>
-            ⚙️ Date & Location {hasActiveFilters&&`(${Object.keys(activeFilters).length})`}
+            ⚙️ Date & Location
+            {hasActiveFilters&&` (${Object.keys(activeFilters).length})`}
           </button>
         </div>
 
@@ -425,12 +466,10 @@ function GalleryTab() {
             <div>
               <label style={{display:"block",fontSize:"12px",fontWeight:"700",
                 color:"#374151",marginBottom:"8px"}}>📍 Filter by Location</label>
-              <input placeholder="Type city, town, village, state..."
-                value={locationSearch}
-                onChange={e=>setLocationSearch(e.target.value)}
+              <input placeholder="City, town, village, state..."
+                value={locationSearch} onChange={e=>setLocationSearch(e.target.value)}
                 style={{width:"100%",padding:"10px 12px",borderRadius:"10px",
-                  border:"1px solid #E5E7EB",fontSize:"14px",
-                  boxSizing:"border-box"}} />
+                  border:"1px solid #E5E7EB",fontSize:"14px",boxSizing:"border-box"}} />
               {locationSearch && (
                 <button onClick={()=>setLocationSearch("")}
                   style={{marginTop:"6px",fontSize:"11px",color:"#DC2626",
@@ -522,7 +561,8 @@ function GalleryTab() {
                 background:"rgba(29,78,216,0.9)",color:"white",
                 borderRadius:"8px",padding:"3px 8px",
                 fontSize:"11px",fontWeight:"600"}}>
-                {img.docType}{JSON.parse(img.celebrities||'[]').length>0 ? ' ⭐' : ''}
+                {img.docType}
+                {JSON.parse(img.celebrities||"[]").length>0?" ⭐":""}
               </div>
             </div>
             <div style={{padding:"12px"}}>
@@ -579,7 +619,7 @@ function GalleryTab() {
             No images found
           </p>
           <p style={{fontSize:"14px"}}>
-            {hasActiveFilters?"Try different filters or clear all":"Upload some images first!"}
+            {hasActiveFilters?"Try different search or clear filters":"Upload some images first!"}
           </p>
         </div>
       )}
